@@ -1,0 +1,67 @@
+services:
+  relay-cleanup:
+    image: docker.io/alpine:3.18.4
+    command: ["rm", "-f", "/relay/vxlan-in.sock", "/relay/vxlan-out.sock"]
+    volumes:
+      - ./data/relay:/relay
+
+  squid:
+    build:
+      context: .
+      dockerfile: Dockerfile.squid
+    cap_add:
+      - NET_ADMIN
+    environment:
+      # VXLAN configuration for the tunnel to the router
+      - VXLAN_VNI=100
+      - TUNNEL_SUBNET=30
+      - SQUID_TUNNEL_IP=10.0.99.1
+      - REMOTE_TUNNEL_IP=10.0.99.2
+      # The target network (e.g., LAN) that will be routed through the tunnel back to the client
+      - REMOTE_NETWORK=
+    volumes:
+      - ./squid.conf:/etc/squid/squid.conf:ro
+      - ./data/ssl:/etc/squid/ssl
+      - ./data/cert:/cert
+      - ./data/squid-log:/var/log/squid
+      - ./data/squid-lib:/var/lib/squid
+      - ./data/squid-cache:/var/cache/squid
+      - ./data/relay:/relay
+    depends_on:
+      relay-cleanup:
+        condition: service_completed_successfully
+
+  relay:
+    image: docker.io/alpine/socat:1.8.0.3
+    network_mode: host
+    user: nobody
+    entrypoint: ["./entrypoint.sh"]
+    volumes:
+      - ./entrypoint.relay.sh:/entrypoint.sh:ro
+      - ./data/relay:/relay
+    environment:
+      # BIND: Interface IP to listen for incoming VXLAN UDP packets (0.0.0.0 for all)
+      - BIND=0.0.0.0
+      # REMOTE_IP: The IP of the router (e.g., OPNsense) to send outgoing VXLAN packets to
+      - REMOTE_IP=
+      # REMOTE_PORT & SOURCE_PORT: UDP ports used for the VXLAN tunnel (standard is 4789, using 14789 here)
+      - REMOTE_PORT=14789
+      - SOURCE_PORT=14789
+    depends_on:
+      squid:
+        condition: service_started
+      relay-cleanup:
+        condition: service_completed_successfully
+
+  nginx:
+    image: docker.io/nginx:stable-alpine3.23-perl
+    entrypoint: ["./entrypoint.override.sh"]
+    volumes:
+      - ./entrypoint.nginx.sh:/entrypoint.override.sh:ro
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./ca-install.sh:/public/install.sh:ro
+      - ./ca-uninstall.sh:/public/uninstall.sh:ro
+      - ./data/cert:/public/cert:ro
+      - ./data/log-nginx:/var/log/nginx
+    depends_on:
+      - squid
