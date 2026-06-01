@@ -1,4 +1,4 @@
-# squid-ssl-bump-vxlan
+# Squid Proxy - SSL Bump VXLAN
 
 **Squid caching proxy with SSL bump, bridged into isolated networks via VXLAN tunnel.**
 
@@ -12,38 +12,37 @@ While routers like OPNsense and pfSense already have built-in plugins for Squid 
 
 However, a critical technical hurdle arises when setting up a transparent proxy on a separate machine from the router: **The `SO_ORIGINAL_DST` limitation.**
 
-When Squid operates in intercept mode (Transparent SSL Bump), it relies on a kernel-level socket option called `SO_ORIGINAL_DST` to determine the true, original destination IP address of the client's request before any NAT occurred. 
-If you simply DNAT (Port Forward) traffic from your edge router directly to the Squid server's IP, the `SO_ORIGINAL_DST` becomes the Squid server itself. Squid loses the original destination, causing a routing loop where it tries to connect to itself, eventually resulting in an error.
+When Squid operates in intercept mode (Transparent SSL Bump), it relies on a kernel-level socket option called `SO_ORIGINAL_DST` to determine the true, original destination IP address of the client's request before any NAT occurred. If you simply DNAT (Port Forward) traffic from your edge router directly to the Squid server's IP, the `SO_ORIGINAL_DST` becomes the Squid server itself. Squid loses the original destination, causing a routing loop where it tries to connect to itself, eventually resulting in an error.
 
 ## The Solution: VXLAN Tunneling
 
-To preserve the `SO_ORIGINAL_DST`, the traffic must arrive at the Squid server's kernel natively, as if Squid were the router itself. 
+To preserve the `SO_ORIGINAL_DST`, the traffic must arrive at the Squid server's kernel natively, as if Squid were the router itself.
 
 While there are many tunneling protocols, **VXLAN** was chosen for its simplicity. Because it operates over Layer 4 (UDP), it is relatively easy to manipulate and pass through a userland proxy if needed. By extending a VXLAN tunnel from the router directly into the Squid environment, the proxy receives the raw packets, allowing the local iptables rules to correctly capture the `SO_ORIGINAL_DST`.
 
 ## Architecture: Why the separated `relay` container?
 
-To make this work, Squid requires complex `iptables` rules for VXLAN termination and traffic redirection (`REDIRECT` targets). 
+To make this work, Squid requires complex `iptables` rules for VXLAN termination and traffic redirection (`REDIRECT` targets).
 
 While it is entirely possible to run Squid with `network_mode: host` and manage these rules directly on the host's network namespace (or create custom network namespaces manually), doing so risks creating a messy and potentially destructive situation for the host's primary networking rules.
 
-To keep things clean, safe, and easily manageable by Docker, we decided to **isolate Squid within its own container network namespace**. 
-Because Docker's standard bridge networks drop external VXLAN traffic, we introduced a **userland proxy (the `relay` container)**. 
+To keep things clean, safe, and easily manageable by Docker, we decided to **isolate Squid within its own container network namespace**.
+Because Docker's standard bridge networks drop external VXLAN traffic, we introduced a **userland proxy (the `relay` container)**.
 
 ```mermaid
 graph TD
     Client -->|HTTP/HTTPS| Router[Edge Router / OPNsense]
     Router -->|VXLAN UDP 14789| Host_Port[Docker Host]
-    
+
     subgraph Docker Stack
         Host_Port -->|UDP| Relay[Relay Container<br/>network_mode: host]
         Relay -->|socat UDP to UDS| Sock_IN[/relay/vxlan-in.sock/]
-        
+
         Sock_IN -->|socat UDS to UDP| Kernel[Squid Container<br/>Isolated Namespace]
         Kernel -->|Linux VXLAN| IF[Interface: vxlan-opn]
         IF -->|iptables REDIRECT| Squid[Squid Process<br/>Ports 3126/3127]
     end
-    
+
     Squid -->|Fetch & Cache| Internet((Internet))
 ```
 
